@@ -49,6 +49,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
 | Option | Effect |
 |---|---|
 | `-ModelPath`, `-PartsPath` | Folders for the official model and the parts. An existing folder is checked and completed |
+| `-SkipParts` | Downloads the official model and checks the parts already in `-PartsPath` without downloading them |
 | `-SkipDownloads` | Checks the files already in both folders without downloading |
 | `-HfRevision` | Another full commit hash of the parts |
 | `-RyzenEnv`, `-RyzenPath` | Another name for the Ryzen AI environment, or another SDK folder (default `C:\Program Files\RyzenAI\1.8.0`) |
@@ -187,6 +188,6 @@ The default destination is `rebuild\`. Use `-Out` to choose another folder. To s
 
 ## License
 
-The scripts use the MIT License ([LICENSE](LICENSE)). The NPU parts are derived from h2oai/h2o-lightning-4b under the Apache License 2.0, Copyright 2026 H2O.ai, Inc., which is fine-tuned from Qwen/Qwen3.5-4B, Copyright 2026 Alibaba Cloud. The vision encoder is also derived from amd/Qwen3.5_4B_rai_1.9.0_npu, whose modifications are under the MIT License, Copyright (c) 2025 Advanced Micro Devices, Inc. The official shim and model files are downloaded from H2O.ai and are not part of this repository.
+The scripts use the MIT License ([LICENSE](LICENSE)). The NPU parts are derived from h2oai/h2o-lightning-4b under the Apache License 2.0, Copyright 2026 H2O.ai, Inc., which is fine-tuned from Qwen/Qwen3.5-4B, Copyright 2026 Alibaba Cloud. The vision encoder is also derived from amd/Qwen3.5_4B_rai_1.9.0_npu, whose modifications are under the MIT License, Copyright (c) 2025 Advanced Micro Devices, Inc. The text of the Apache License 2.0 is in [LICENSE-Apache-2.0.txt](LICENSE-Apache-2.0.txt). The official shim and model files are downloaded from H2O.ai and are not part of this repository.
 
 This port is unofficial. See [NOTICE](NOTICE) for sources and licenses. AMD and Ryzen are trademarks of Advanced Micro Devices, Inc.

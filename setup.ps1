@@ -5,6 +5,7 @@
 # 2. Creates the engine environment (h2o-npu-engine): Python 3.12.16, PyTorch 2.15.0 and torchvision 0.29.2 for the CPU,
 #    environments/engine.txt (and environments/convert.txt with -WithConvert).
 # 3. Downloads h2oai/h2o-lightning-4b and the NPU parts at the revisions in configs/example.json and checks them.
+#    -SkipParts checks the parts already in -PartsPath without downloading them; -SkipDownloads checks both.
 param(
     [string]$EngineEnv = 'h2o-npu-engine',
     [string]$RyzenEnv = 'ryzen-ai-1.8.0',
@@ -13,6 +14,7 @@ param(
     [string]$PartsPath,
     [string]$HfRevision,
     [switch]$SkipDownloads,
+    [switch]$SkipParts,
     [switch]$WithConvert
 )
 $ErrorActionPreference = 'Stop'
@@ -23,7 +25,7 @@ if (-not $ModelPath) { $ModelPath = Join-Path $root 'models\h2o-lightning-4b' }
 if (-not $PartsPath) { $PartsPath = Join-Path $root 'parts' }
 $ModelPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ModelPath)
 $PartsPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PartsPath)
-if (-not $SkipDownloads -and $HfRevision -cnotmatch '^[0-9a-f]{40}$') {
+if (-not $SkipDownloads -and -not $SkipParts -and $HfRevision -cnotmatch '^[0-9a-f]{40}$') {
     [Console]::Error.WriteLine('The parts revision is not pinned in configs/example.json. Set parts_revision to a full commit hash or pass -HfRevision.')
     exit 2
 }
@@ -117,8 +119,14 @@ $pending = Join-Path $root 'configs\local.pending.json'
 [IO.File]::WriteAllText($pending, ($local | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
 try {
     $options = @((Join-Path $root 'tools\download.py'), '--config', $pending)
-    if ($SkipDownloads) { $options += '--check-only' }
-    Invoke-Python $enginePython $options
+    if ($SkipDownloads) {
+        Invoke-Python $enginePython ($options + '--check-only')
+    } elseif ($SkipParts) {
+        Invoke-Python $enginePython ($options + '--skip-parts')
+        Invoke-Python $enginePython ($options + @('--skip-model', '--check-only'))
+    } else {
+        Invoke-Python $enginePython $options
+    }
     Move-Item -LiteralPath $pending -Destination $config -Force
 } finally {
     if (Test-Path -LiteralPath $pending) { Remove-Item -LiteralPath $pending }
