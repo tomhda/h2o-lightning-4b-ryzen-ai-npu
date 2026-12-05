@@ -1,0 +1,7 @@
+# Added to the engine environment by setup.ps1 -WithConvert, for convert.ps1 (export and two-way conversion).
+flatbuffers==25.12.19
+ml_dtypes==0.7.0
+onnx==1.22.0
+onnx-ir==1.0.0
+onnxruntime==1.32.0
+protobuf==7.36.2

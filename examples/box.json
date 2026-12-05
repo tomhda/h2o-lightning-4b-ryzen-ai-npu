@@ -1,0 +1,11 @@
+{
+  "state": {
+    "screen": "(replaced by --image screen=<file>)"
+  },
+  "questions": {
+    "search": {
+      "type": "box",
+      "instructions": "the main search box in `screen`"
+    }
+  }
+}

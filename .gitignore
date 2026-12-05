@@ -1,0 +1,12 @@
+/configs/local*.json
+/models/
+/parts/
+/rebuild/
+/logs/
+*.onnx
+*.onnx.data
+*.bin
+*.safetensors
+*.npz
+*.zip
+__pycache__/

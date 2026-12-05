@@ -1,0 +1,22 @@
+{
+  "state": {
+    "message": "I was charged twice this month. Please refund one of the payments."
+  },
+  "questions": {
+    "respond": {
+      "type": "noul",
+      "instructions": "Should the billing assistant respond to this message?",
+      "criteria": {"true": "yes", "false": "no"}
+    },
+    "kind": {
+      "type": "choice",
+      "instructions": "What is the request about?",
+      "criteria": {"billing": "billing or refunds", "incident": "a service outage", "chat": "small talk"}
+    },
+    "urgency": {
+      "type": "score",
+      "instructions": "How urgent is it?",
+      "criteria": ["low", "medium", "high"]
+    }
+  }
+}

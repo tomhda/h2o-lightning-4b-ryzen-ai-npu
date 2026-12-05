@@ -1,0 +1,25 @@
+# Notice
+
+H2O-Lightning-4B is licensed under the Apache License 2.0, Copyright 2026 H2O.ai, Inc. It is fine-tuned from Qwen/Qwen3.5-4B, Copyright 2026 Alibaba Cloud, licensed under the Apache License 2.0.
+
+This is an unofficial port of H2O-Lightning-4B for AMD Ryzen AI. The scripts are at https://github.com/tomhda/h2o-lightning-4b-ryzen-ai-npu and the NPU parts are at https://huggingface.co/Tomoali/h2o-lightning-4b-ryzen-ai-npu.
+
+## Sources
+
+| Source | Revision | License | Used for | Redistribution |
+|---|---|---|---|---|
+| h2oai/h2o-lightning-4b | ab3244739a970d21ab67125825efe3d20b111675 | Apache-2.0 (LICENSE-Apache-2.0.txt). The shim includes portions under the MIT License and the Apache License 2.0 that its NOTICE lists. | Language model weights, vision encoder weights, tokenizer, chat template, shim, serve_config.json, calibration head and tokenizer contract | The NPU and CPU language models and the NPU vision encoder are distributed on Hugging Face under the Apache License 2.0. Setup downloads the official files from H2O.ai. |
+| amd/Qwen3.5_4B_rai_1.9.0_npu | ec5cc3c1c09aab8fd35e5acf75f49d887413ca41 | AMD's modifications under the MIT License, Copyright (c) 2025 Advanced Micro Devices, Inc. Base model under the Apache License 2.0. | vision.onnx, the ONNX export of the Qwen3.5-4B vision encoder that the NPU vision encoder is converted from | The converted vision encoder is distributed on Hugging Face with AMD's notice (LICENSE-AMD). convert.ps1 downloads the original. |
+| AMD Ryzen AI Software | 1.8.0 | AMD's license | ONNX Runtime GenAI model builder, model_generate and onnx_utils for conversion. ONNX Runtime with the Ryzen AI Light execution provider for inference | Install the SDK from AMD. The scripts load the model builder from the SDK's conda environment. Nothing from the SDK is redistributed. |
+| tomhda/h2o-lightning-4b-ryzen-ai-npu | | MIT (LICENSE) | Original setup, serving and conversion scripts | The scripts are distributed on GitHub. |
+
+By default setup obtains every file of h2oai/h2o-lightning-4b at the pinned revision, unmodified. serve.ps1 runs the official h2o_lightning_shim.py with serve_config.json and the official tokenizer_check.py from that folder.
+
+## Changes in the NPU parts
+
+- The language model is exported to ONNX with int4 weights in blocks of 32 by the ONNX Runtime GenAI model builder of Ryzen AI Software 1.8.0. The model builder's configuration is given the rotary settings under the names it reads, and the model also outputs the final normalization.
+- The NPU language model is converted from that export by model_generate of Ryzen AI Software 1.8.0, with the maximum sequence length set to 4,096. Linear attention, normalizations and matrix multiplications with fewer than 64 outputs stay on the CPU.
+- Both language models get an input that selects two-way attention in the eight full-attention layers and outputs for the residual stream entering layers 10, 16, 21 and 26.
+- The vision encoder is converted for the NPU by onnx_utils of Ryzen AI Software 1.8.0. The fractional part of the position embedding interpolation is restored after the conversion, and an input selects the patches that fill the NPU's patch count.
+
+AMD and Ryzen are trademarks of Advanced Micro Devices, Inc.

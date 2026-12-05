@@ -1,0 +1,17 @@
+{
+  "state": {
+    "screen": "(replaced by --image screen=<file>)"
+  },
+  "questions": {
+    "login": {
+      "type": "noul",
+      "instructions": "Is a sign-in form visible in `screen`?",
+      "criteria": {"true": "yes", "false": "no"}
+    },
+    "page": {
+      "type": "choice",
+      "instructions": "What kind of page is `screen`?",
+      "criteria": {"shop": "an online shop", "article": "a news article", "docs": "documentation", "other": "something else"}
+    }
+  }
+}
