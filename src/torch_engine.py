@@ -87,12 +87,18 @@ class TorchEngine:
         self.tok = AutoTokenizer.from_pretrained(self.model_dir / "tokenizer")
         self.proc = AutoProcessor.from_pretrained(self.model_dir, tokenizer=self.tok)
         t = time.perf_counter()
+        from transformers.utils import logging as hf_logging
         config = AutoConfig.from_pretrained(self.model_dir)
+        verbosity = hf_logging.get_verbosity()
         if not text_layers:
             config.text_config.num_hidden_layers = 0
             config.text_config.layer_types = []
-        self.model = Qwen3_5ForConditionalGeneration.from_pretrained(
-            self.model_dir, config=config, dtype=torch.bfloat16, attn_implementation="sdpa")
+            hf_logging.set_verbosity_error()     # its load report would list every decoder weight as unexpected
+        try:
+            self.model = Qwen3_5ForConditionalGeneration.from_pretrained(
+                self.model_dir, config=config, dtype=torch.bfloat16, attn_implementation="sdpa")
+        finally:
+            hf_logging.set_verbosity(verbosity)
         self.model.eval()
         self.load_seconds = time.perf_counter() - t
         self.qmod = qmod
