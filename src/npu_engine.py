@@ -5,7 +5,8 @@ What stays in this process, as in TorchEngine: the served tokenizer and chat tem
 embeddings (bf16; with the image features put in the image slots, as the model's forward does), the M-RoPE positions
 (get_rope_index with images; 0..n-1 in each of the 3 rows without), and the output head in float32 on the final norm's
 output. The 32 decoder layers and the final norm are the ONNX model's; it takes the embeddings in float16 and returns
-the final norm's output at the last position. The torch decoder layers are dropped after loading.
+the final norm's output at the last position. The torch model is built without its decoder layers
+(TorchEngine(text_layers=False)).
 
 Images: with LMClient(vision=...), the image features come from the NPU vision encoder in the worker, one image per
 call; an image with more patches than the NPU model takes (8,192) is computed by the torch encoder here, and counted
@@ -24,7 +25,6 @@ A prompt longer than the NPU session's limit (lm_worker.py --max-seq, 4,096 toke
 """
 from __future__ import annotations
 
-import gc
 import json
 import os
 import pathlib
@@ -111,16 +111,14 @@ class LMClient:
 
 class OnnxEngine(RE.TorchEngine):
     def __init__(self, lm: LMClient, threads=8, log_path=None, split_one_way=True, drop_torch_layers=True, **kw):
-        super().__init__(threads=threads, log_path=log_path, split_one_way=split_one_way, verify_split=False, **kw)
+        super().__init__(threads=threads, log_path=log_path, split_one_way=split_one_way, verify_split=False,
+                         text_layers=not drop_torch_layers, **kw)
         self.lm = lm
         self.max_read = lm.info.get("max_seq")     # the NPU session's limit (lm_worker.py --max-seq): longer is refused
         self.vision_fallbacks = 0
         self.torch_vision = self.vision_compute
         if lm.info.get("vision"):
             self.vision_compute = self._vision_onnx
-        if drop_torch_layers:
-            self.model.model.language_model.layers = torch.nn.ModuleList()
-            gc.collect()
 
     def _vision_onnx(self, pixel_values, image_grid_thw, **kw):
         """get_image_features from the worker's vision encoder, image by image (the ONNX model takes one); an image

@@ -75,8 +75,10 @@ def _decode_image(url: str):
 
 class TorchEngine:
     def __init__(self, model_dir, threads=8, log_path=None, cache_size=48, split_one_way=True,
-                 verify_split=False):
-        from transformers import AutoProcessor, AutoTokenizer, Qwen3_5ForConditionalGeneration
+                 verify_split=False, text_layers=True):
+        """text_layers=False (npu_engine.py, whose decoder layers are the ONNX model's): the model is built without its
+        32 decoder layers, so only the embeddings, the final norm and the vision encoder are read from the weights"""
+        from transformers import AutoConfig, AutoProcessor, AutoTokenizer, Qwen3_5ForConditionalGeneration
         import transformers.models.qwen3_5.modeling_qwen3_5 as qmod
         torch.set_num_threads(threads)
         self.model_dir = pathlib.Path(model_dir)
@@ -85,8 +87,12 @@ class TorchEngine:
         self.tok = AutoTokenizer.from_pretrained(self.model_dir / "tokenizer")
         self.proc = AutoProcessor.from_pretrained(self.model_dir, tokenizer=self.tok)
         t = time.perf_counter()
+        config = AutoConfig.from_pretrained(self.model_dir)
+        if not text_layers:
+            config.text_config.num_hidden_layers = 0
+            config.text_config.layer_types = []
         self.model = Qwen3_5ForConditionalGeneration.from_pretrained(
-            self.model_dir, dtype=torch.bfloat16, attn_implementation="sdpa")
+            self.model_dir, config=config, dtype=torch.bfloat16, attn_implementation="sdpa")
         self.model.eval()
         self.load_seconds = time.perf_counter() - t
         self.qmod = qmod
@@ -103,8 +109,9 @@ class TorchEngine:
                 raise RuntimeError(f"no single token for letter {L}")
             self.letter_ids[L] = ids
         self._captured = {}
-        for L in RES_LAYERS:
-            lm.layers[L].register_forward_pre_hook(self._pre_hook(L), with_kwargs=True)
+        if text_layers:
+            for L in RES_LAYERS:
+                lm.layers[L].register_forward_pre_hook(self._pre_hook(L), with_kwargs=True)
         lm.norm.register_forward_hook(self._norm_hook)
         # the vision encoder's output for one image at one size is the same in every read (it never depends on the
         # prompt or on two-way), so it is computed once and reused, keyed on the processed pixels and the grid
