@@ -32,7 +32,7 @@ Two-way reads, the official default, lift the causal mask in the eight full-atte
 
 - [Ryzen AI Software 1.8.0](https://ryzenai.docs.amd.com/en/1.8/inst.html) with its NPU driver. The installer creates the `ryzen-ai-1.8.0` conda environment.
 - Miniforge or another conda installation, and Git.
-- About TODO_DISK GB of free SSD space. See [Disk](#disk).
+- About 18 GB of free SSD space. See [Disk](#disk).
 
 ```powershell
 git clone https://github.com/tomhda/h2o-lightning-4b-ryzen-ai-npu
@@ -60,9 +60,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
 
 | | Size |
 |---|---:|
-| Official model (h2oai/h2o-lightning-4b) | TODO_MODEL GB |
+| Official model (h2oai/h2o-lightning-4b) | 9.38 GB |
 | NPU parts (Hugging Face) | 7.52 GB |
-| Engine environment | TODO_ENV GB |
+| Engine environment | 1.04 GB |
 
 ## Start the server
 
@@ -70,7 +70,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\serve.ps1
 ```
 
-`serve.ps1` follows the order of the official `serve.sh`. It checks the official tokenizer and calibration head files against the model's `engine/*.SHA256`, starts the engine, runs the official `tokenizer_check.py` against it, starts the shim and sends one text and one image request through it. It prints a line that begins with `H2O-Lightning-4B ready on http://127.0.0.1:8741/v1/systemone`. The engine needs about 25 seconds to load. Ctrl-C stops the shim, the engine and the NPU worker. The NPU worker's log is `logs\worker.log`.
+`serve.ps1` follows the order of the official `serve.sh`. It checks the official tokenizer and calibration head files against the model's `engine/*.SHA256`, starts the engine, runs the official `tokenizer_check.py` against it, starts the shim and sends one text and one image request through it. It prints a line that begins with `H2O-Lightning-4B ready on http://127.0.0.1:8741/v1/systemone` about 45 seconds after the start. Ctrl-C stops the shim, the engine and the NPU worker. The NPU worker's log is `logs\worker.log`.
 
 Environment variables, as for `serve.sh`:
 
@@ -94,7 +94,17 @@ Invoke-RestMethod -Method Post -ContentType 'application/json' -InFile .\example
 
 [examples/text.json](examples/text.json) asks one yes/no, one choice and one score question about a message.
 
-TODO_RESPONSE
+```json
+"answers": {
+  "respond": {"type": "noul", "noul": 0.938},
+  "kind": {"type": "choice", "choice": "billing",
+           "probabilities": {"billing": 0.996, "incident": 0.002, "chat": 0.002}, "confidence": 0.994},
+  "urgency": {"type": "score", "score": 1.428, "legend": {"0": "low", "1": "medium", "2": "high"},
+              "probabilities": {"0": 0.084, "1": 0.403, "2": 0.513}, "confidence": 0.269}
+}
+```
+
+The answers above are rounded. The request took 4.2 seconds.
 
 `examples/request.py` uses only the Python standard library and runs with any Python 3.8 or later, such as the engine environment's. It puts image files into the request as data URIs and prints the status, the time and the response.
 
@@ -105,7 +115,11 @@ python examples\request.py examples\box.json --image screen=C:\path\to\screensho
 
 ### Prompt length
 
-A read takes up to 4,096 tokens, the length set for the NPU session. The engine reports the official maximum model length of 131,072 tokens to the shim, so the shim's state cut and image budget stay as shipped. A prompt over 4,096 tokens is refused in vLLM's wording, which the shim answers with 422. A 1280×800 screenshot with one question takes about 1,030 tokens.
+A read takes up to 4,096 tokens, the length set for the NPU session. The engine reports the official maximum model length of 131,072 tokens to the shim, so the shim's state cut and image budget stay as shipped. A prompt over 4,096 tokens is refused in vLLM's wording within 0.1 seconds, which the shim answers with 422. A 1280×800 screenshot with one question takes about 1,030 tokens. A two-way read of 4,055 tokens took 26.8 seconds.
+
+### Large images
+
+With the shipped image budget, the image re-read of a screenshot over about 2.1 million pixels, such as 2560×1440, has more than 8,192 patches, and the vision encoder runs on the CPU. A 2560×1600 screenshot read at 12,800 patches (`SHIM_MAX_PIXELS=3276800`) took 151.5 seconds for two questions.
 
 ## Measured
 
@@ -145,12 +159,17 @@ Box questions: 76 questions on the 22 public screenshots, 54 of them about an el
 - A box request has three or four box questions. IoU is against boxes marked by hand on the screenshots, with 0 for an unread box.
 - The box tokens are the same in two-way and one-way starts, because the shim asks for box generation without the two-way flag.
 
-| Memory | |
+| Memory, private bytes | |
 |---|---:|
-| NPU worker after loading | 9.2 GB |
-| Engine after loading | 3.2 GB |
-| Engine while loading | 8.9 GB |
-| TODO_MEMORY_4096 | |
+| NPU worker after loading | 8.3 GB |
+| Engine after loading | 3.1 GB |
+| NPU worker during a two-way read of 4,055 tokens | 12.7 GB |
+| Engine while encoding a 12,800-patch image on the CPU | 3.7 GB |
+| Engine, NPU worker and shim together, highest | 15.8 GB |
+
+- Sampled once a second. The NPU worker returned to 8.5 GB within 20 seconds after the 4,055-token read.
+
+From a fresh clone with a new engine environment and a new download of the official model, the four text cases and the 11 screenshots at 1280×800 gave the same probabilities as the runs above, two-way and one-way, and the 11 box requests at 1280×800 gave the same boxes.
 
 ## Differences from the official serving
 
@@ -167,9 +186,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -WithConvert -Sk
 powershell -NoProfile -ExecutionPolicy Bypass -File .\convert.ps1
 ```
 
-`convert.ps1` downloads `vision.onnx` from amd/Qwen3.5_4B_rai_1.9.0_npu at a pinned commit and checks its SHA256. It then exports the int4 language model with the model builder in the `ryzen-ai-1.8.0` environment, converts it for the NPU with `model_generate`, adds the two-way input and the residual outputs to both language models, and converts the vision encoder with `onnx_utils`. `tools/convert/rai_patch/` adds the shape inference that Ryzen AI 1.8.0 lacks for the Gated DeltaNet operators and keeps the operators whose NPU results were wrong on the CPU. It changes nothing in the installed SDK. Finally the script writes `manifest.json` and compares it with the parts in `configs/local.json`.
+`convert.ps1` downloads `vision.onnx` from amd/Qwen3.5_4B_rai_1.9.0_npu at a pinned commit and checks its SHA256. It then exports the int4 language model with the model builder in the `ryzen-ai-1.8.0` environment, converts it for the NPU with `model_generate`, adds the two-way input and the residual outputs to both language models, and converts the vision encoder with `onnx_utils`. It creates the vision encoder's NPU session once, which writes the `dd_metastate_*` files that later sessions read, and removes the files the server does not read. `tools/convert/rai_patch/` adds the shape inference that Ryzen AI 1.8.0 lacks for the Gated DeltaNet operators and keeps the operators whose NPU results were wrong on the CPU. It changes nothing in the installed SDK. Finally the script writes `manifest.json` and compares it with the parts in `configs/local.json`.
 
-TODO_REBUILD
+On the verified configuration the script took 13 minutes, 10 of them in `model_generate`. Compared with the parts on Hugging Face, 19 of the 25 files had the same SHA256. `language-npu/model.onnx` and `vision-npu/replaced.onnx` held the same graph with its `value_info` in another order. The four `dd_metastate_*.state` and `.meta` files had the same sizes; the NPU runtime writes them differently even in two first sessions on the same model. The rebuilt vision encoder gave bit-identical outputs at 1,024, 3,840 and 8,192 patches, and the rebuilt parts gave the same probabilities as the released parts on the four text cases and the 11 screenshots at 1280×800, two-way.
 
 The default destination is `rebuild\`. Use `-Out` to choose another folder. To serve rebuilt parts, set `parts_path` in `configs/local.json` to that folder.
 
