@@ -3,7 +3,7 @@
 #     powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -WithConvert -SkipDownloads    (once)
 #     powershell -NoProfile -ExecutionPolicy Bypass -File .\convert.ps1 [-Out rebuild]
 # Steps: the language model export (int4, blocks of 32), its NPU conversion, the two-way and residual outputs on both,
-# the vision encoder's NPU conversion with its two fixes, and manifest.json with the comparison.
+# the vision encoder's NPU conversion with its two fixes and its first NPU session, and manifest.json with the comparison.
 param([string]$Out, [string]$Config)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -40,7 +40,15 @@ Step 'language model export' @((Join-Path $root 'tools\convert\export_oga.py'), 
 Step 'NPU conversion of the language model' @((Join-Path $root 'tools\convert\npu_convert.py'), '--env', $ryzenEnv, '--input', $cpu, '--output', $npu)
 Step 'two-way reads (CPU int4)' @((Join-Path $root 'tools\convert\twoway_convert.py'), $cpu)
 Step 'two-way reads (NPU)' @((Join-Path $root 'tools\convert\twoway_convert.py'), $npu)
-Step 'NPU conversion of the vision encoder' @((Join-Path $root 'tools\convert\vision_convert.py'), '--env', $ryzenEnv, '--input', $source, '--output', $vision)
+Step 'NPU conversion of the vision encoder' @((Join-Path $root 'tools\convert\vision_convert.py'), '--env', $ryzenEnv, '--input', $source, '--output', $vision, '--deployment', $local.deployment)
 Remove-Item -Recurse -Force (Split-Path $source)
+# files the server does not read: the model builder's copies of the tokenizer and config, and the one-way models that
+# twoway_convert.py keeps
+foreach ($d in @($cpu, $npu)) {
+    foreach ($f in @('model_oneway.onnx', 'config.json', 'tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja')) {
+        $p = Join-Path $d $f
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p }
+    }
+}
 Step 'manifest and comparison' @((Join-Path $root 'tools\make_manifest.py'), $Out, '--compare', (Join-Path $local.parts_path 'manifest.json'))
 Write-Host "The rebuilt parts are in $Out. To serve them, set parts_path in configs/local.json to this folder."

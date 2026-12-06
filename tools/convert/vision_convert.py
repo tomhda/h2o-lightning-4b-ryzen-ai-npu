@@ -19,8 +19,14 @@ no attention mask, so every real patch also attends to the padding (cosine 0.75-
 position embedding, rotary cos / sin) pad with copies of the image's own 2x2 windows instead: a copy computes exactly
 like its original, so only the copied windows' weight in the softmax changes (0.93-0.97 on the same screens).
 
+Last (write_metastate), the NPU session is created once from inside the folder with relative paths: the runtime
+writes the dd_metastate_* files that the session reads from then on, and the conversion's cache/node_conv3d_*.const
+files, no longer read, are removed.
+
   python tools/convert/vision_convert.py --env <ryzen-ai-1.8.0 env folder> --input vision.onnx --output <folder>
+      [--deployment <Ryzen AI>/deployment]
   python tools/convert/vision_convert.py --fix-only <folder>/replaced.onnx      (both fixes alone, on a converted model)
+  python tools/convert/vision_convert.py --metastate <folder> <deployment>      (the last step alone)
 """
 from __future__ import annotations
 
@@ -96,7 +102,38 @@ def add_copy_padding(model: pathlib.Path) -> int:
     return added
 
 
+def write_metastate(folder: pathlib.Path, deployment: pathlib.Path) -> int:
+    """creates the NPU session on <folder>/replaced.onnx once, with the working folder set to <folder> and the model and
+    cache given as relative paths (an absolute folder would be written into the dd_metastate files); the runtime writes
+    the dd_metastate_* files next to replaced.onnx, and the cache/node_conv3d_*.const files they were built from are
+    removed; returns the number of dd_metastate files"""
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "src"))
+    import lm_worker
+    folder = folder.resolve()
+    here = os.getcwd()
+    os.chdir(folder)
+    try:
+        sess = lm_worker.vision_npu_session(pathlib.Path("replaced.onnx"), deployment, 4)
+        del sess
+    finally:
+        os.chdir(here)
+    states = sorted(folder.glob("dd_metastate_*"))
+    names = {p.name for p in states}
+    need = ["dd_metastate_Llm_Vision_node_conv3d.fconst", "dd_metastate_Llm_Vision_node_conv3d.state"] + [
+        f"dd_metastate_Llm_Vision_node_conv3d_num_patches_{n}_.{e}" for n in (1024, 4096, 8192)
+        for e in ("ctrlpkt", "meta", "super")]
+    missing = [n for n in need if n not in names]
+    if missing:
+        raise RuntimeError(f"the session did not write {missing}")
+    for p in (folder / "cache").glob("node_conv3d_*.const"):
+        p.unlink()
+    return len(states)
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--metastate":
+        print("dd_metastate files written:", write_metastate(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])))
+        return
     if len(sys.argv) == 3 and sys.argv[1] == "--fix-only":
         print("position interpolation fixed in", fix_pos_interpolation(pathlib.Path(sys.argv[2])), "places")
         print("copy padding: Gathers added", add_copy_padding(pathlib.Path(sys.argv[2])))
@@ -105,6 +142,7 @@ def main():
     ap.add_argument("--env", required=True, help="the ryzen-ai-1.8.0 conda environment folder")
     ap.add_argument("--input", required=True, help="vision.onnx of amd/Qwen3.5_4B_rai_1.9.0_npu")
     ap.add_argument("--output", required=True)
+    ap.add_argument("--deployment", default=r"C:\Program Files\RyzenAI\1.8.0\deployment")
     a = ap.parse_args()
     env_dir = pathlib.Path(a.env)
     tool = env_dir / "Scripts" / "onnx_utils.exe"
@@ -124,8 +162,11 @@ def main():
         code = subprocess.run(cmd, env=env, cwd=work).returncode
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    if code == 0:       # in the 1.8.0 environment's python, which has onnx
+    if code == 0:       # in the 1.8.0 environment's python, which has onnx and the NPU provider
         code = subprocess.run([str(env_dir / "python.exe"), __file__, "--fix-only", str(out / "replaced.onnx")],
+                              env=env).returncode
+    if code == 0:
+        code = subprocess.run([str(env_dir / "python.exe"), __file__, "--metastate", str(out), a.deployment],
                               env=env).returncode
     sys.exit(code)
 
