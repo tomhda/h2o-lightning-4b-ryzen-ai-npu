@@ -1,37 +1,14 @@
-"""The converted language model (tools/convert: export_oga.py, then model_generate for the NPU) in its own process, so it
-runs in the Ryzen AI 1.8.0 environment (its onnxruntime 1.27 with the RyzenAILight provider) while the shim, the
-tokenizer and the embeddings stay in the engine environment (transformers 5.19). --device cpu runs the CPU int4 model
-on the CPU provider of any onnxruntime that has the Qwen3.5 operators.
-
-The two environments have different numpy versions, so nothing is pickled: a message is a JSON header followed by raw
-little-endian array bytes (wire.pack / wire.unpack below, shared with the client in npu_engine.py).
-
-Requests (header "op"):
-- run: inputs_embeds float16 [1, S, H], position_ids int64 [3, 1, S]; "past": the name of kept state to continue from
-  (or null: an empty cache), "keep": a name to keep this read's state under (or null), "two_way": read with the
-  full-attention layers unmasked (only a model from twoway_convert.py, which has the input `bidirectional`). Returns the
-  final norm's output at the last position (float32 [H]), with twoway_convert.py's model also the residual entering
-  layers 10 / 16 / 21 / 26 at the last position (float32 [4, H], "residual"), and the seconds.
-  "generation": use the separate decode-state store, leaving the four image prefixes untouched. "all_hidden":
-  return hidden at every input position (debug checks only), rather than just the last position.
-  With --decode-model, a generation's one-token reads go to a second session, on the CPU provider, of the exported
-  model (the CPU int4 folder): the prompt read stays on this session, and its state is handed to the CPU session in
-  that session's input types right after it (the seconds include the hand-over). On the NPU a one-token read costs
-  about 0.75 s (some 320 NPU calls of about 2 ms each), on the CPU int4 about 0.1 s.
-- vision (only with --vision): pixel_values float32 [patches, 1536] and image_grid_thw int64 [1, 3] of one image.
-  Returns its merged features (float32 [patches / 4, 2560]) and the seconds.
-- drop: forget the kept state with that name ("generation": the separate decode store).
-- info: the session's inputs, outputs and providers (and the vision session's, with the most patches it takes:
-  8,192 on the NPU, the largest of the converted model's sizes). close.
-
-  python src/lm_worker.py --model <folder> --device npu|cpu [--deployment "C:/Program Files/RyzenAI/1.8.0/deployment"]
-      [--vision <replaced.onnx or vision.onnx> [--vision-device npu|cpu]] [--decode-model <CPU int4 folder>]
-It listens on 127.0.0.1 (a free port, printed as "PORT <n>") with the authkey from H2O_LM_AUTHKEY.
+"""Ryzen AI 1.9.0 language and vision sessions in a separate worker process.
+State stays in NPU memory, with past and present bound to the same buffers. Prompt reads return the last-position
+int4 logits; box generation returns hidden states for the CPU's constrained float32 head. Messages use JSON headers
+and raw array bytes so the engine and worker can use different numpy versions. The worker listens on a free loopback
+port, announced as PORT <n>, authenticated with H2O_LM_AUTHKEY.
 """
 from __future__ import annotations
 
 import argparse
 import collections
+import ctypes
 import json
 import os
 import pathlib
@@ -100,7 +77,7 @@ def npu_session(model: pathlib.Path, deployment: pathlib.Path, threads: int, max
     so.inter_op_num_threads = 1
     so.enable_cpu_mem_arena = False
     so.enable_mem_pattern = False
-    # the RyzenAI options (hybrid_opt_*, external_data_file): 1.8.0's model_generate writes them under
+    # RyzenAI options (hybrid_opt_*, external_data_file) are written under
     # provider_options [{"RyzenAI": {...}}], d1-2B's genai_config has them directly in session_options; both are read,
     # and given to the provider and as session config entries
     session_options = json.loads((model / "genai_config.json").read_text(encoding="utf-8"))["model"]["decoder"][
@@ -122,23 +99,6 @@ def npu_session(model: pathlib.Path, deployment: pathlib.Path, threads: int, max
     so.add_session_config_entry("dd_cache", str(model / "cache"))
     so.register_custom_ops_library(str(dll))
     return ort.InferenceSession(str(model / "model.onnx"), so)
-
-
-def cpu_session(model: pathlib.Path, threads: int):
-    import onnxruntime as ort
-    so = ort.SessionOptions()
-    so.intra_op_num_threads = threads
-    so.inter_op_num_threads = 1
-    return ort.InferenceSession(str(model / "model.onnx"), so, providers=["CPUExecutionProvider"])
-
-
-def cpu_session_file(model: pathlib.Path, threads: int):
-    """a session on the CPU provider for an ONNX file (the vision encoder before the NPU conversion)"""
-    import onnxruntime as ort
-    so = ort.SessionOptions()
-    so.intra_op_num_threads = threads
-    so.inter_op_num_threads = 1
-    return ort.InferenceSession(str(model), so, providers=["CPUExecutionProvider"])
 
 
 # ---------------------------------------------------------------------- the model
@@ -208,49 +168,37 @@ def to_float(v) -> np.ndarray:
 class LM:
     """past and present states stay OrtValues: a run's present states are fed back as they are"""
 
-    def __init__(self, sess, keep=4, decode=None):
+    def __init__(self, sess, shared_len, keep=4):
         import onnxruntime as ort
         self.ort = ort
         self.sess = sess
         self.inputs = {i.name: i for i in sess.get_inputs()}
         self.outputs = [o.name for o in sess.get_outputs()]
-        self.past_names = [n for n in self.inputs if n.startswith("past_key_values.")]
-        self.present_of = {n: "present." + n[len("past_key_values."):] for n in self.past_names}
+        # 0.14's export names every state past_key_values.<layer>.<kind>; 0.18's (Ryzen AI 1.9.0) names the Gated DeltaNet
+        # states past.<layer>.conv / past.<layer>.recurrent; both return them as present.<layer>.<kind>
+        self.past_names = [n for n in self.inputs if n.startswith(("past_key_values.", "past."))]
+        self.present_of = {n: "present." + n.split(".", 1)[1] for n in self.past_names}
         for p, q in self.present_of.items():
             if q not in self.outputs:
                 raise RuntimeError(f"no output {q} for input {p}")
         if "hidden_states" not in self.outputs:
             raise RuntimeError(f"the model has no hidden_states output: {self.outputs}")
-        # the logits are not fetched: the head is applied in float32 by the client
-        self.two_way = "bidirectional" in self.inputs                     # twoway_convert.py
-        self.residual = sorted((o for o in self.outputs if o.startswith("residual.")), key=lambda o: int(o.split(".")[1]))
-        self.fetch = ["hidden_states"] + list(self.present_of.values()) + self.residual
+        # the logits are fetched only when a read asks for them (run's logits, the shared-buffer reads): otherwise the
+        # head is applied in float32 by the client
+        self.logits = None          # the last such read's logits, float32 [vocabulary]
+        if "logits" not in self.outputs:
+            raise RuntimeError("the Ryzen AI 1.9.0 model must output logits")
         self.kept = collections.OrderedDict()
         self.generating = {}
         self.keep = keep
-        self.max_seq = None
-        # --decode-model: an LM on a CPU session of the exported model, for a generation's one-token reads
-        self.decode = decode
-        if decode is not None:
-            missing = set(self.past_names) ^ set(decode.past_names)
-            if missing:
-                raise RuntimeError(f"the decode model's states differ from this model's: {sorted(missing)}")
-
-    def hand_over(self, outs, total):
-        """this run's present states as the decode LM's past inputs (OrtValues of its input types; the full-attention
-        keys and values cut to the total length, should the cache give them longer)"""
-        state = {}
-        for p, q in self.present_of.items():
-            a = to_float(outs[q])
-            if p.endswith((".key", ".value")) and a.shape[2] > total:
-                a = a[:, :, :total]
-            state[p], _ = self.decode.value(p, a)      # the OrtValue holds its array
-        return state
+        self.max_seq = shared_len
+        self.shared_len = shared_len
+        self.kv_names = {n for n in self.past_names if n.endswith((".key", ".value"))}
+        self._work = self._scratch = None
+        self.memory_info = None     # the provider's memory (set by main for the shared-buffer reads)
 
     def drop(self, name, generation=False):
         (self.generating if generation else self.kept).pop(name, None)
-        if generation and self.decode is not None:
-            self.decode.generating.pop(name, None)
 
     def value(self, name, a):
         """(OrtValue for input name from float/int array a, the array it wraps: keep it alive while the value is used)"""
@@ -258,60 +206,90 @@ class LM:
         buf = as_type(a, elem)
         return self.ort.OrtValue.ortvalue_from_numpy_with_onnx_type(buf, elem), buf
 
-    def empty(self, name):
+    def run(self, emb, pos, past_name=None, keep_name=None, generation=False, logits=False):
+        return self.run_shared(emb, pos, past_name, keep_name, generation, logits)
+
+    def alloc(self, name):
+        """an OrtValue for input name in the provider's memory (RyzenMM), the keys / values shared_len positions
+        long (not cleared)"""
         i = self.inputs[name]
-        shape = [1 if d == "batch_size" else 0 if isinstance(d, str) else d for d in i.shape]
-        return self.value(name, np.zeros(shape, np.float32))
+        shape = [1 if d == "batch_size" else self.shared_len if isinstance(d, str) else d for d in i.shape]
+        return self.ort.OrtValue.ortvalue_from_shape_and_type(shape, ELEM[i.type], memory_info=self.memory_info)
 
-    def past_len(self, past):
-        for n in self.past_names:
-            if n.endswith(".key"):
-                return past[n].shape()[2]
-        return 0
-
-    def run(self, emb, pos, past_name=None, keep_name=None, two_way=False, generation=False, all_hidden=False):
-        if two_way and not self.two_way:
-            raise RuntimeError("this model reads one-way only (no input bidirectional: run twoway_convert.py)")
-        if generation and past_name and self.decode is not None:
-            return self.decode.run(emb, pos, past_name, keep_name, two_way, True, all_hidden)
-        hold = []
+    def run_shared(self, emb, pos, past_name, keep_name, generation, logits=False):
+        """A read for Ryzen AI 1.9.0's token fusion: every state (keys / values, Gated DeltaNet conv and recurrent
+        states) in the provider's memory (RyzenMM), bound as both past and present, as onnxruntime-genai does with
+        past_present_share_buffer; the one-token node refuses anything else ("Bad Argument"), the full-attention op
+        (GQO) refuses separate past and present keys / values.
+        The keys / values are written after the kept positions, so a kept state is its buffers and its length, and a
+        read that continues from it without keeping its own state leaves the kept positions as they were. The Gated
+        DeltaNet states are updated in place, so they are copied into a working set before such a read (some 25 MB);
+        a state kept under the name it continues from (a generation's steps) is updated in place. A state kept under
+        another name than the one it continues from gets copies of the key / value buffers."""
         store = self.generating if generation else self.kept
+        linear_names = [p for p in self.past_names if p not in self.kv_names]
+        if self._work is None:      # the Gated DeltaNet states of a read that is not kept / continues another state
+            self._work = {p: self.alloc(p) for p in linear_names}
+        if self._scratch is None:   # the keys / values of a read without past that is not kept
+            self._scratch = {p: self.alloc(p) for p in self.kv_names}
+        values = {}
         if past_name:
-            past = store[past_name]
+            state = store[past_name]
             if not generation:
                 self.kept.move_to_end(past_name)
+            length = state["len"]
+            values.update({p: state["values"][p] for p in self.kv_names})
+            if keep_name == past_name:
+                values.update({p: state["values"][p] for p in linear_names})
+            else:
+                for p in linear_names:
+                    src = state["values"][p]
+                    ctypes.memmove(self._work[p].data_ptr(), src.data_ptr(), src.tensor_size_in_bytes())
+                    values[p] = self._work[p]
+                if keep_name:
+                    for p in self.kv_names:
+                        v = self.alloc(p)
+                        ctypes.memmove(v.data_ptr(), values[p].data_ptr(), v.tensor_size_in_bytes())
+                        values[p] = v
         else:
-            past = {}
-            for n in self.past_names:
-                past[n], buf = self.empty(n)
-                hold.append(buf)
+            length = 0
+            for p in linear_names:
+                ctypes.memset(self._work[p].data_ptr(), 0, self._work[p].tensor_size_in_bytes())
+                values[p] = self._work[p]
+            values.update({p: self.alloc(p) if keep_name else self._scratch[p] for p in self.kv_names})
         s = emb.shape[1]
-        total = self.past_len(past) + s
-        feeds = dict(past)
+        total = length + s
+        if total > self.shared_len:
+            raise RuntimeError(f"{total} positions: the key / value buffers hold {self.shared_len}")
+        binding = self.sess.io_binding()
+        hold = []
         for name, a in (("inputs_embeds", emb), ("position_ids", pos), ("attention_mask", np.ones((1, total), np.int64))):
-            feeds[name], buf = self.value(name, a)
+            v, buf = self.value(name, a)
             hold.append(buf)
-        if self.two_way:
-            flag = np.array([bool(two_way)])
-            feeds["bidirectional"] = self.ort.OrtValue.ortvalue_from_numpy(flag)
-            hold.append(flag)
+            binding.bind_ortvalue_input(name, v)
+        binding.bind_output("hidden_states")
+        if logits:
+            binding.bind_output("logits")
+        for p in self.past_names:
+            binding.bind_ortvalue_input(p, values[p])
+            binding.bind_ortvalue_output(self.present_of[p], values[p])
         t = time.perf_counter()
-        outs = dict(zip(self.fetch, self.sess.run_with_ort_values(self.fetch, feeds)))
-        if keep_name and generation and self.decode is not None:
-            h0 = time.perf_counter()
-            self.decode.generating[keep_name] = self.hand_over(outs, total)
-            print(f"hand-over to the decode session {time.perf_counter() - h0:.3f}s ({total} positions)",
-                  file=sys.stderr, flush=True)
-            keep_name = None
+        self.sess.run_with_iobinding(binding)
         dt = time.perf_counter() - t
+        outs = binding.get_outputs()       # in the order bound
+        hidden = to_float(outs[0])
+        if logits:
+            self.logits = to_float(outs[1]).reshape(-1)
         if keep_name:
-            store[keep_name] = {p: outs[q] for p, q in self.present_of.items()}
+            if keep_name != past_name:
+                for p in linear_names:      # the working set becomes the kept state's
+                    values[p] = self._work[p]
+                self._work = None
+            store[keep_name] = {"len": total, "values": values}
             if not generation:
                 while len(self.kept) > self.keep:
                     self.kept.popitem(last=False)
-        res = np.stack([to_float(outs[r])[0, -1] for r in self.residual]) if self.residual else None
-        hidden = to_float(outs['hidden_states'])
-        return (hidden[0] if all_hidden else hidden[0, -1]), res, dt
+        return hidden[0, -1], dt
 
 
 def serve(lm, vision=None):
@@ -327,10 +305,11 @@ def serve(lm, vision=None):
                 op = header["op"]
                 try:
                     if op == "run":
-                        h, res, dt = lm.run(arrays["inputs_embeds"], arrays["position_ids"], header.get("past"),
-                                            header.get("keep"), bool(header.get("two_way")),
-                                            bool(header.get('generation')), bool(header.get('all_hidden')))
-                        out = {"hidden": h} if res is None else {"hidden": h, "residual": res}
+                        h, dt = lm.run(arrays["inputs_embeds"], arrays["position_ids"], header.get("past"),
+                                       header.get("keep"), bool(header.get("generation")), bool(header.get("logits")))
+                        out = {"hidden": h}
+                        if header.get('logits'):
+                            out["logits"] = lm.logits
                         conn.send_bytes(wire.pack({"ok": True, "seconds": dt}, out))
                     elif op == "vision":
                         if vision is None:
@@ -343,10 +322,9 @@ def serve(lm, vision=None):
                     elif op == "info":
                         conn.send_bytes(wire.pack({"ok": True, "providers": lm.sess.get_providers(),
                                                    "inputs": [[i.name, i.type, i.shape] for i in lm.inputs.values()],
-                                                   "outputs": lm.outputs, "two_way": lm.two_way,
-                                                   "residual": lm.residual, "max_seq": lm.max_seq,
-                                                   "decode": None if lm.decode is None else {
-                                                       "providers": lm.decode.sess.get_providers()},
+                                                   "outputs": lm.outputs,
+                                                   "logits": bool(lm.shared_len and "logits" in lm.outputs),
+                                                   "max_seq": lm.max_seq,
                                                    "vision": None if vision is None else {
                                                        "providers": vision.sess.get_providers(),
                                                        "max_patches": vision.max_patches}}))
@@ -364,41 +342,40 @@ def serve(lm, vision=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
-    ap.add_argument("--device", choices=["npu", "cpu"], required=True)
-    ap.add_argument("--deployment", default=r"C:\Program Files\RyzenAI\1.8.0\deployment")
+    ap.add_argument("--deployment", default=r"C:\Program Files\RyzenAI\1.9.0\deployment")
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--max-seq", type=int, default=4096)
-    ap.add_argument("--vision", default=None, help="the vision encoder (replaced.onnx for the NPU, vision.onnx for the CPU)")
-    ap.add_argument("--vision-device", choices=["npu", "cpu"], default=None, help="default: --device")
+    ap.add_argument("--vision", default=None, help="the NPU vision encoder (replaced.onnx)")
     ap.add_argument("--vision-max-patches", type=int, default=8192,
-                    help="the most patches the NPU vision encoder takes (its largest size); none on the CPU")
-    ap.add_argument("--decode-model", default=None,
-                    help="a generation's one-token reads on the CPU provider with this exported folder (CPU int4)")
+                    help="the most patches the NPU vision encoder takes (its largest size)")
     a = ap.parse_args()
     model = pathlib.Path(a.model)
     t = time.perf_counter()
-    sess = (npu_session(model, pathlib.Path(a.deployment), a.threads, a.max_seq) if a.device == "npu"
-            else cpu_session(model, a.threads))
+    sess = npu_session(model, pathlib.Path(a.deployment), a.threads, a.max_seq)
     print(f"session ready in {time.perf_counter() - t:.1f}s, providers {sess.get_providers()}", file=sys.stderr,
           flush=True)
     vision = None
     if a.vision:
-        vdev = a.vision_device or a.device
         t = time.perf_counter()
         vpath = pathlib.Path(a.vision)
-        vsess = (vision_npu_session(vpath, pathlib.Path(a.deployment), a.threads) if vdev == "npu"
-                 else cpu_session_file(vpath, a.threads))
-        vision = Vision(vsess, a.vision_max_patches if vdev == "npu" else None)
+        vsess = vision_npu_session(vpath, pathlib.Path(a.deployment), a.threads)
+        vision = Vision(vsess, a.vision_max_patches)
         print(f"vision session ready in {time.perf_counter() - t:.1f}s, providers {vsess.get_providers()}",
               file=sys.stderr, flush=True)
-    decode = None
-    if a.decode_model:
-        t = time.perf_counter()
-        decode = LM(cpu_session(pathlib.Path(a.decode_model), a.threads))
-        print(f"decode session ready in {time.perf_counter() - t:.1f}s, providers {decode.sess.get_providers()}",
-              file=sys.stderr, flush=True)
-    lm = LM(sess, decode=decode)
-    lm.max_seq = a.max_seq if a.device == "npu" else None      # the most tokens one read takes on the NPU
+    config = json.loads((model / "genai_config.json").read_text(encoding="utf-8"))
+    rai = {}
+    for po in config["model"]["decoder"]["session_options"].get("provider_options") or []:
+        rai.update(po.get("RyzenAI") or {})
+    if str(rai.get("fusion_opt_io_bind_kv_cache")) != "1":
+        raise RuntimeError("expected Ryzen AI 1.9.0 token fusion with shared state buffers")
+    shared_len = int(config["search"]["max_length"])
+    if shared_len != a.max_seq:
+        raise RuntimeError(f"converted context {shared_len} differs from --max-seq {a.max_seq}")
+    print(f"keys / values in shared buffers of {shared_len} positions", file=sys.stderr, flush=True)
+    lm = LM(sess, shared_len=shared_len)
+    import onnxruntime as ort
+    devices, _ = npu_devices(pathlib.Path(a.deployment))
+    lm.memory_info = devices[0].memory_info(ort.OrtDeviceMemoryType.DEFAULT)
     serve(lm, vision)
 
 

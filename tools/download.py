@@ -62,19 +62,31 @@ def model(cfg, check_only):
 def parts(cfg, check_only):
     dest = pathlib.Path(cfg["parts_path"])
     if not check_only:
-        from huggingface_hub import snapshot_download
+        from huggingface_hub import hf_hub_download
         repo, rev = cfg["parts_repo"], cfg["parts_revision"]
         if len(rev) != 40:
             print("parts_revision is not a full commit hash: set it in configs/example.json or pass -HfRevision",
                   flush=True)
             return False
         print(f"downloading {repo}@{rev[:12]} to {dest}", flush=True)
-        snapshot_download(repo, revision=rev, local_dir=dest)
+        # Check the runtime version before fetching the multi-GB model files.
+        hf_hub_download(repo, "manifest.json", revision=rev, local_dir=dest)
     manifest = dest / "manifest.json"
     if not manifest.is_file():
         print(f"{manifest} not found", flush=True)
         return False
-    files = json.loads(manifest.read_text(encoding="utf-8"))["files"]
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    if data.get("ryzen_ai_version") != "1.9.0" or data.get("reading") != "one-way":
+        print("parts are not the Ryzen AI 1.9.0 one-way release; use its full commit with -HfRevision, or rebuild the parts", flush=True)
+        return False
+    files = data["files"]
+    if not {"language-npu/model.onnx", "language-npu/genai_config.json", "vision-npu/replaced.onnx"} <= files.keys():
+        print("parts manifest is missing a required 1.9.0 runtime file", flush=True)
+        return False
+    if not check_only:
+        from huggingface_hub import snapshot_download
+        snapshot_download(repo, revision=rev, local_dir=dest,
+                          allow_patterns=list(files) + data.get("documents", []) + ["manifest.json"])
     bad = 0
     for name, meta in files.items():
         err = check_file(dest / name, meta["size"], meta["sha256"])

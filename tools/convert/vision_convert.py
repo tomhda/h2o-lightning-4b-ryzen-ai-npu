@@ -1,35 +1,7 @@
-"""The NPU conversion of the vision encoder: Ryzen AI 1.8.0's `onnx_utils optimize vit --model-type qwen3` (the
-partition strategy qwen3_vision.yaml: the matmuls, attention, convolution, adds and layer norms as the NPU's SD
-operators, the patches padded to 1,024 / 4,096 / 8,192 and the output cut back), started with the 1.8.0 environment's
-folders on PATH, in a temporary folder (removed afterwards).
-
-The input is the ONNX of Qwen3.5-4B's vision encoder from AMD's Qwen3.5_4B_rai_1.9.0_npu (vision.onnx, exported with
-torch 2.10); all 297 of its vision weights are bit-identical to h2o-lightning-4b's, so it is h2o-lightning-4b's
-vision encoder.
-
-After the conversion, one fix to the part left on the CPU (fix_pos_interpolation): the position embedding is
-interpolated between the 48 x 48 learned positions, and the fraction between two of them is computed as
-x - float(int(x)); the conversion's graph clean-up drops the int / float round trip as if it changed nothing and leaves
-x - x, so every fraction is 0 and each patch takes the position at the lower corner. That alone moved the encoder's
-output to a cosine of about 0.86-0.90 against the CPU; the fix puts the round trip back.
-
-Then the padding (add_copy_padding): the NPU part takes 1,024 / 4,096 / 8,192 patches and pads with zero patches, with
-no attention mask, so every real patch also attends to the padding (cosine 0.75-0.83 for 4,400-6,400 patches padded to
-8,192). A graph input pad_index (vision_pad.copy_index) and a Gather in front of each of the 4 DynamicPad nodes (pixels,
-position embedding, rotary cos / sin) pad with copies of the image's own 2x2 windows instead: a copy computes exactly
-like its original, so only the copied windows' weight in the softmax changes (0.93-0.97 on the same screens).
-
-Last (write_metastate), the NPU session is created once from inside the folder with relative paths: the runtime
-writes the dd_metastate_* files that the session reads from then on, and the conversion's cache/node_conv3d_*.const
-files, no longer read, are removed.
-
-  python tools/convert/vision_convert.py --env <ryzen-ai-1.8.0 env folder> --input vision.onnx --output <folder>
-      [--deployment <Ryzen AI>/deployment]
-  python tools/convert/vision_convert.py --fix-only <folder>/replaced.onnx      (both fixes alone, on a converted model)
-  python tools/convert/vision_convert.py --metastate <folder> <deployment>      (the last step alone)
+"""Convert the vision encoder with Ryzen AI 1.9.0 and create its cache using relative paths.
+The position interpolation, patch-copy padding and float32 rotary frequencies follow the reference model.
 """
 from __future__ import annotations
-
 import argparse
 import os
 import pathlib
@@ -38,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 
+HERE = pathlib.Path(__file__).resolve().parent
 
 def fix_pos_interpolation(model: pathlib.Path) -> int:
     """every Sub(x, x) whose x is also cast to an integer: the second x becomes float(int(x)) again; the weights stay
@@ -79,7 +52,9 @@ def add_copy_padding(model: pathlib.Path) -> int:
     """a graph input pad_index (int64 [padded patches], vision_pad.copy_index) and a Gather(x, pad_index) in front of
     every DynamicPad, so the patches reach the NPU already padded with copies of whole windows instead of zeros; the
     output is still cut back to the real patches (its length comes from pixel_values as fed); returns the Gathers
-    added (0 if the model has pad_index already)"""
+    added (0 if the model has pad_index already). The patch axis is the place of num_patches in the DynamicPad's
+    input_shape attribute (1.9.0 pads the position embedding as [1, num_patches, 1024]; the other inputs, and all of
+    1.8.0's, have the patches first)"""
     import onnx
     from onnx import TensorProto, helper
     m = onnx.load(str(model), load_external_data=False)
@@ -92,7 +67,10 @@ def add_copy_padding(model: pathlib.Path) -> int:
         if n.op_type == "DynamicPad":
             src = n.input[0]
             out = f"{src}_copy_padded"
-            order.append(helper.make_node("Gather", [src, "pad_index"], [out], axis=0, name=f"{src}_copy_pad"))
+            shape = next((helper.get_attribute_value(a) for a in n.attribute if a.name == "input_shape"), b"")
+            dims = shape.decode().split(",") if shape else []
+            axis = dims.index("num_patches") if "num_patches" in dims else 0
+            order.append(helper.make_node("Gather", [src, "pad_index"], [out], axis=axis, name=f"{src}_copy_pad"))
             n.input[0] = out
             added += 1
         order.append(n)
@@ -100,6 +78,34 @@ def add_copy_padding(model: pathlib.Path) -> int:
     g.node.extend(order)
     onnx.save(m, str(model))
     return added
+
+
+ROTARY_THETA = 10000.0
+
+
+def fix_inv_freq(model: pathlib.Path, out: pathlib.Path | None = None) -> float:
+    """AMD's vision.onnx stores visual.rotary_pos_emb.inv_freq (16 values, float32) as the bf16 rounding of
+    1 / theta^(2i/32); the reference computes it in float32 (found in pplx-npu, 12-06). Writes the values the
+    reference's torch computes (the same expression, float32) and saves to `out` (default: the model) through a new
+    file, so a hardlinked copy of the model is not changed; returns the largest relative change"""
+    import numpy as np
+    import onnx
+    import torch
+    from onnx import numpy_helper
+    m = onnx.load(str(model), load_external_data=False)
+    t = next(t for t in m.graph.initializer if t.name == "visual.rotary_pos_emb.inv_freq")
+    if t.data_location == onnx.TensorProto.EXTERNAL:
+        raise RuntimeError("inv_freq is in the external data file")
+    old = numpy_helper.to_array(t)
+    dim = 2 * old.size
+    # transformers' Qwen3_5VisionRotaryEmbedding: 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
+    new = (1.0 / (ROTARY_THETA ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))).numpy().astype(np.float32)
+    t.CopyFrom(numpy_helper.from_array(new, t.name))
+    out = out or model
+    tmp = out.with_name(out.name + ".tmp")
+    onnx.save(m, str(tmp))
+    os.replace(tmp, out)
+    return float(np.max(np.abs(old.astype(np.float64) - new) / new))
 
 
 def write_metastate(folder: pathlib.Path, deployment: pathlib.Path) -> int:
@@ -118,58 +124,61 @@ def write_metastate(folder: pathlib.Path, deployment: pathlib.Path) -> int:
     finally:
         os.chdir(here)
     states = sorted(folder.glob("dd_metastate_*"))
-    names = {p.name for p in states}
-    need = ["dd_metastate_Llm_Vision_node_conv3d.fconst", "dd_metastate_Llm_Vision_node_conv3d.state"] + [
-        f"dd_metastate_Llm_Vision_node_conv3d_num_patches_{n}_.{e}" for n in (1024, 4096, 8192)
-        for e in ("ctrlpkt", "meta", "super")]
-    missing = [n for n in need if n not in names]
-    if missing:
-        raise RuntimeError(f"the session did not write {missing}")
-    for p in (folder / "cache").glob("node_conv3d_*.const"):
+    if not states or not any(p.suffix == ".state" for p in states) or not any(p.suffix == ".meta" for p in states):
+        raise RuntimeError("the vision session did not write dd_metastate state and meta files")
+    if not any(p.suffix == ".fconst" for p in states):
+        raise RuntimeError("the vision session did not write its compiled constants")
+    # The fused vision node now reads dd_metastate's compiled .fconst, as in the previous public conversion.
+    # Language constants are different: they must remain when its first session is left to the user.
+    for p in (folder / "cache").glob("*.const"):
         p.unlink()
     return len(states)
 
 
+def leave():
+    """End this process without unloading the Ryzen AI 1.9.0 runtime: after a session has done its work the runtime can
+    fail while its DLLs are detached (exit 0xC0000409), on a normal exit and on os._exit alike. TerminateProcess skips
+    the detach. Call it only after the results are written and checked."""
+    import ctypes
+    sys.stdout.flush()
+    sys.stderr.flush()
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    kernel32.TerminateProcess(kernel32.GetCurrentProcess(), 0)
+
+
 def main():
     if len(sys.argv) == 4 and sys.argv[1] == "--metastate":
-        print("dd_metastate files written:", write_metastate(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])))
-        return
-    if len(sys.argv) == 3 and sys.argv[1] == "--fix-only":
-        print("position interpolation fixed in", fix_pos_interpolation(pathlib.Path(sys.argv[2])), "places")
-        print("copy padding: Gathers added", add_copy_padding(pathlib.Path(sys.argv[2])))
-        return
+        print("dd_metastate files written:", write_metastate(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])),
+              flush=True)
+        leave()
     ap = argparse.ArgumentParser()
-    ap.add_argument("--env", required=True, help="the ryzen-ai-1.8.0 conda environment folder")
-    ap.add_argument("--input", required=True, help="vision.onnx of amd/Qwen3.5_4B_rai_1.9.0_npu")
+    ap.add_argument("--python", required=True, help="Ryzen AI 1.9.0 venv Scripts/python.exe")
+    ap.add_argument("--input", required=True)
     ap.add_argument("--output", required=True)
-    ap.add_argument("--deployment", default=r"C:\Program Files\RyzenAI\1.8.0\deployment")
+    ap.add_argument("--deployment", required=True)
     a = ap.parse_args()
-    env_dir = pathlib.Path(a.env)
-    tool = env_dir / "Scripts" / "onnx_utils.exe"
+    python = pathlib.Path(a.python).resolve()
+    tool = python.parent / "onnx_utils.exe"
     if not tool.is_file():
         ap.error(f"{tool} not found")
-    env = dict(os.environ)
-    env["PATH"] = os.pathsep.join([str(env_dir), str(env_dir / "Library" / "bin"), str(env_dir / "Scripts"),
-                                   env.get("PATH", "")])
-    env["PYTHONUTF8"] = "1"
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONPATH=str(HERE / "rai_patch190"))
+    env["PATH"] = os.pathsep.join([str(python.parent), a.deployment, env.get("PATH", "")])
+    env["RYZEN_AI_INSTALLATION_PATH"] = str(pathlib.Path(a.deployment).resolve().parent)
     out = pathlib.Path(a.output).resolve()
     out.mkdir(parents=True, exist_ok=True)
     cmd = [str(tool), "optimize", "--input-model", str(pathlib.Path(a.input).resolve()),
-           "--output-model", str(out / "replaced.onnx"), "vit", "--model-type", "qwen3"]
-    print(" ".join(cmd), flush=True)
-    work = pathlib.Path(tempfile.mkdtemp(prefix="h2o-vision-convert-"))
-    try:
-        code = subprocess.run(cmd, env=env, cwd=work).returncode
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-    if code == 0:       # in the 1.8.0 environment's python, which has onnx and the NPU provider
-        code = subprocess.run([str(env_dir / "python.exe"), __file__, "--fix-only", str(out / "replaced.onnx")],
-                              env=env).returncode
-    if code == 0:
-        code = subprocess.run([str(env_dir / "python.exe"), __file__, "--metastate", str(out), a.deployment],
-                              env=env).returncode
-    sys.exit(code)
-
+           "--output-model", str(out / "replaced.onnx"), "vit", "--model-type", "qwen3.5", "--arch", "aie2p"]
+    with tempfile.TemporaryDirectory(prefix="h2o-vision-convert-") as work:
+        subprocess.run(cmd, env=env, cwd=work, check=True)
+    model = out / "replaced.onnx"
+    if not model.is_file():
+        raise RuntimeError("onnx_utils did not produce replaced.onnx")
+    print("position interpolation fixed in", fix_pos_interpolation(model), "places")
+    print("copy padding: Gathers added", add_copy_padding(model))
+    print("rotary inv_freq relative change", fix_inv_freq(model))
+    subprocess.run([str(python), "-B", __file__, "--metastate", str(out), a.deployment], env=env, check=True)
 
 if __name__ == "__main__":
     main()

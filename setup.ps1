@@ -1,15 +1,9 @@
-# Sets up H2O-Lightning-4B on the AMD Ryzen AI NPU and writes configs/local.json for serve.ps1 and convert.ps1.
-#     powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
-# 1. Finds the ryzen-ai-1.8.0 conda environment and Ryzen AI's deployment folder (both from the Ryzen AI Software
-#    1.8.0 installer). The NPU worker runs in that environment as it is; nothing is installed into it.
-# 2. Creates the engine environment (h2o-npu-engine): Python 3.12.16, PyTorch 2.15.0 and torchvision 0.29.2 for the CPU,
-#    environments/engine.txt (and environments/convert.txt with -WithConvert).
-# 3. Downloads h2oai/h2o-lightning-4b and the NPU parts at the revisions in configs/example.json and checks them.
-#    -SkipParts checks the parts already in -PartsPath without downloading them; -SkipDownloads checks both.
+# Sets up the engine and verifies Ryzen AI 1.9.0 and the pinned model/parts.
 param(
     [string]$EngineEnv = 'h2o-npu-engine',
-    [string]$RyzenEnv = 'ryzen-ai-1.8.0',
-    [string]$RyzenPath = (Join-Path $env:ProgramFiles 'RyzenAI\1.8.0'),
+    [string]$EnginePython,
+    [string]$RyzenPython = (Join-Path $env:ProgramFiles 'RyzenAI\ryzen-ai-1.9.0\Scripts\python.exe'),
+    [string]$Deployment = (Join-Path $env:ProgramFiles 'RyzenAI\1.9.0\deployment'),
     [string]$ModelPath,
     [string]$PartsPath,
     [string]$HfRevision,
@@ -30,6 +24,35 @@ if (-not $SkipDownloads -and -not $SkipParts -and $HfRevision -cnotmatch '^[0-9a
     exit 2
 }
 
+function Invoke-Python([string]$Python, [string[]]$Arguments) {
+    $prefix = Split-Path $Python
+    $original = $env:Path
+    $oldUtf8 = $env:PYTHONUTF8
+    try {
+        $env:Path = "$prefix;$prefix\Library\bin;$prefix\Scripts;$original"
+        $env:PYTHONUTF8 = '1'
+        & $Python -B @Arguments
+        if ($LASTEXITCODE -ne 0) { throw "python $($Arguments -join ' ') exited with $LASTEXITCODE" }
+    } finally {
+        $env:PYTHONUTF8 = $oldUtf8
+        $env:Path = $original
+    }
+}
+
+# The SDK installer creates a venv; never install into it here.
+$ryzenPython = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RyzenPython)
+$deployment = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Deployment)
+if (-not (Test-Path -LiteralPath $ryzenPython -PathType Leaf)) { throw 'Ryzen AI 1.9.0 venv python.exe not found: pass -RyzenPython.' }
+if (-not (Test-Path -LiteralPath (Join-Path $deployment 'onnxruntime_providers_ryzenai.dll') -PathType Leaf)) {
+    throw 'Ryzen AI provider DLL not found: pass -Deployment.'
+}
+Invoke-Python $ryzenPython @('-c', "import importlib.metadata as m; assert m.version('onnxruntime-providers-ryzenai')=='1.9.0'; import onnxruntime; print('Ryzen AI 1.9.0, onnxruntime', onnxruntime.__version__)")
+
+# 2. the engine environment
+if ($EnginePython) {
+    $enginePython = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EnginePython)
+    if (-not (Test-Path -LiteralPath $enginePython -PathType Leaf)) { throw 'Engine python.exe not found' }
+} else {
 $conda = (Get-Command conda.exe -ErrorAction SilentlyContinue).Source
 if (-not $conda) {
     $conda = @(
@@ -56,33 +79,8 @@ function Find-EnvPython([string]$Name) {
         if (Test-Path -LiteralPath $python -PathType Leaf) { return $python }
     }
 }
-function Invoke-Python([string]$Python, [string[]]$Arguments) {
-    $prefix = Split-Path $Python
-    $original = $env:Path
-    $oldUtf8 = $env:PYTHONUTF8
-    try {
-        $env:Path = "$prefix;$prefix\Library\bin;$prefix\Scripts;$original"
-        $env:PYTHONUTF8 = '1'
-        & $Python -B @Arguments
-        if ($LASTEXITCODE -ne 0) { throw "python $($Arguments -join ' ') exited with $LASTEXITCODE" }
-    } finally {
-        $env:PYTHONUTF8 = $oldUtf8
-        $env:Path = $original
-    }
+    $enginePython = Find-EnvPython $EngineEnv
 }
-
-# 1. Ryzen AI
-$ryzenPython = Find-EnvPython $RyzenEnv
-if (-not $ryzenPython) { throw "The conda environment $RyzenEnv was not found. Install Ryzen AI Software 1.8.0 (it creates $RyzenEnv) or pass -RyzenEnv." }
-$deployment = Join-Path $RyzenPath 'deployment'
-if (-not (Test-Path -LiteralPath (Join-Path $deployment 'onnxruntime_providers_ryzenai.dll') -PathType Leaf)) {
-    throw "onnxruntime_providers_ryzenai.dll was not found in $deployment. Pass -RyzenPath with the Ryzen AI Software 1.8.0 folder."
-}
-$ortVersion = & $ryzenPython -c "import onnxruntime; print(onnxruntime.__version__)"
-Write-Host "Ryzen AI: $ryzenPython (onnxruntime $ortVersion), $deployment"
-
-# 2. the engine environment
-$enginePython = Find-EnvPython $EngineEnv
 if (-not $enginePython) {
     $started = Get-Date
     & $conda create --name $EngineEnv --yes python=3.12.16 pip
@@ -99,9 +97,10 @@ Invoke-Python $enginePython @('-m', 'pip', 'check')
 
 # 3. the model and the parts
 $local = [ordered]@{
+    ryzen_ai_version = "1.9.0"
+    reading = "one-way"
     engine_python = $enginePython
     ryzen_python = $ryzenPython
-    ryzen_env = (Split-Path $ryzenPython)
     deployment = $deployment
     model_path = $ModelPath
     parts_path = $PartsPath

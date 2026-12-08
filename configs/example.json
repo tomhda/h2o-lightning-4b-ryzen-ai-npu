@@ -1,4 +1,6 @@
 {
+  "ryzen_ai_version": "1.9.0",
+  "reading": "one-way",
   "model_repo": "h2oai/h2o-lightning-4b",
   "model_revision": "ab3244739a970d21ab67125825efe3d20b111675",
   "parts_repo": "Tomoali/h2o-lightning-4b-ryzen-ai-npu",

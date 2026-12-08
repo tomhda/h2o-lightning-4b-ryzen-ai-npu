@@ -6,7 +6,7 @@
 #
 # Paths come from configs/local.json (setup.ps1 writes it; -Config selects another file). Settings, as environment
 # variables like serve.sh's:
-#   READING      two-way (default) or one-way (SHIM_ATTENTION_MODE=causal, no residual capture)
+#   READING      one-way (SHIM_ATTENTION_MODE=causal)
 #   PORT         the shim (8741)          ENGINE_PORT  the engine (8000)
 #   MAX_IMAGES   images per request, 1 to 16 (default from serve_config.json, 8)
 #   AFFINITY     a hexadecimal CPU mask for the engine and its worker, e.g. 3333 for the four Zen 5 cores of a
@@ -14,6 +14,7 @@
 param([string]$Config)
 $ErrorActionPreference = 'Stop'
 $Here = $PSScriptRoot
+$env:KMP_BLOCKTIME = '0'
 $env:PYTHONUTF8 = '1'     # the official scripts open their JSON files without an encoding (cp932 on a Japanese Windows)
 
 function Stop-Start([string]$Message) { [Console]::Error.WriteLine($Message); exit 1 }
@@ -23,18 +24,22 @@ function Setting([string]$Name, [string]$Default) {
     return $v.Trim()
 }
 
+$Reading = Setting 'READING' 'one-way'
+if ($Reading -eq 'two-way') { Stop-Start 'two-way reads require tag rai-1.8.0 with Ryzen AI Software 1.8.0. This version reads one-way only.' }
+if ($Reading -ne 'one-way') { Stop-Start 'READING must be one-way' }
+
 if (-not $Config) { $Config = Join-Path $Here 'configs\local.json' }
 if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) { Stop-Start "$Config not found: run setup.ps1 first" }
 $local = Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json
+if ($local.ryzen_ai_version -ne '1.9.0') { Stop-Start 'Run setup.ps1 for Ryzen AI 1.9.0 before serving.' }
 $Model = $local.model_path
 $Parts = $local.parts_path
 $EnginePy = $local.engine_python
 $RyzenPy = $local.ryzen_python
 $Deployment = $local.deployment
 $NpuModel = Join-Path $Parts 'language-npu'
-$CpuModel = Join-Path $Parts 'language-cpu'
 $VisionModel = Join-Path $Parts 'vision-npu\replaced.onnx'
-foreach ($p in @($Model, $NpuModel, $CpuModel, $Deployment)) {
+foreach ($p in @($Model, $NpuModel, $Deployment)) {
     if (-not (Test-Path -LiteralPath $p -PathType Container)) { Stop-Start "not found: $p (run setup.ps1)" }
 }
 foreach ($p in @($VisionModel, $EnginePy, $RyzenPy)) {
@@ -44,10 +49,6 @@ foreach ($p in @($VisionModel, $EnginePy, $RyzenPy)) {
 $Port = [int](Setting 'PORT' '8741')
 $EnginePort = [int](Setting 'ENGINE_PORT' '8000')
 $Affinity = Setting 'AFFINITY' ''
-$Reading = Setting 'READING' 'two-way'
-if ($Reading -ne 'two-way' -and $Reading -ne 'one-way') { Stop-Start 'READING must be two-way or one-way' }
-$Read2 = $Reading -eq 'two-way'
-
 # the official folder's pinned files, as serve.sh checks them (engine/*.SHA256: "<sha256>  <path>")
 function Test-Sums([string]$SumsFile) {
     foreach ($line in Get-Content -LiteralPath (Join-Path $Model $SumsFile)) {
@@ -68,28 +69,15 @@ $Calhead = Test-Path -LiteralPath (Join-Path $Model 'calhead_4b_yfr.npz')
 if ($CalheadNamed -and -not $Calhead) {
     Stop-Start 'serve_config.json names the residual calibration head but calhead_4b_yfr.npz (its weights) is missing: run setup.ps1 again'
 }
-if ($Read2 -and $Calhead -and -not (Test-Sums 'engine\calhead_weights.SHA256')) {
-    Stop-Start 'calhead_4b_yfr.npz does not match engine/calhead_weights.SHA256: run setup.ps1 again'
-}
-
 # images per request: the shim works the number out once, before anything starts (serve.sh's first question)
 $MaxImages = (& $EnginePy $Shim --config $ServeConfig --print-max-images 2>&1 | Select-Object -Last 1).ToString().Trim()
 if ($LASTEXITCODE -ne 0 -or $MaxImages -notmatch '^\d+$') { Stop-Start "REFUSE: could not work out the number of images per request (MAX_IMAGES): $MaxImages" }
 $env:MAX_IMAGES = $MaxImages
 $env:SHIM_MAX_IMAGES = $MaxImages
 
-# the reading: two-way with the residual capture for the calibration head; one-way as serve.sh's READING=one-way
+$env:SHIM_ATTENTION_MODE = 'causal'
 foreach ($k in @('SHIM_RESIDUAL_ROUTER', 'SHIM_RESIDUAL_ALWAYS', 'LIGHTNING_REASON_URL', 'LIGHTNING_REASON_MODEL', 'SHIM_READING_FALLBACK')) {
     Remove-Item "Env:$k" -ErrorAction SilentlyContinue
-}
-$Residual = $false
-if ($Read2) {
-    $mode = ([string]$env:SHIM_ATTENTION_MODE).Trim().ToLower()
-    if ($mode -eq 'causal' -or $mode -eq 'one-way') { Stop-Start "SHIM_ATTENTION_MODE=$($env:SHIM_ATTENTION_MODE): use READING=one-way for the one-way reading; unset SHIM_ATTENTION_MODE" }
-    $Residual = $Calhead
-} else {
-    $env:SHIM_ATTENTION_MODE = 'causal'
-    if ($Calhead) { Write-Host 'calibration head: this start reads one-way (no residual capture): every answer keeps the per-type temperatures' }
 }
 if (Test-Path -LiteralPath (Join-Path $Model 'router_head.npz')) {
     Write-Host 'adaptive reasoning: off (it thinks in free text, which this engine does not generate)'
@@ -119,9 +107,8 @@ function Post-Json([string]$Body) {
 
 try {
     $engineArgs = @("`"$Here\src\engine_server.py`"", '--engine', 'npu', '--model', "`"$Model`"", '--lm-model', "`"$NpuModel`"",
-        '--vision-model', "`"$VisionModel`"", '--cpu-model', "`"$CpuModel`"", '--ryzen-python', "`"$RyzenPy`"",
+        '--vision-model', "`"$VisionModel`"", '--ryzen-python', "`"$RyzenPy`"",
         '--deployment', "`"$Deployment`"", '--port', $EnginePort, '--worker-log', "`"$Logs\worker.log`"")
-    if ($Residual) { $engineArgs += '--residual' }
     $engine = Start-Process -FilePath $EnginePy -ArgumentList $engineArgs -NoNewWindow -PassThru
     $Procs += $engine
     if ($Affinity) { $engine.ProcessorAffinity = [IntPtr][Convert]::ToInt64($Affinity, 16) }   # the worker inherits it
@@ -143,7 +130,7 @@ try {
     try {
         Post-Json '{"state": {"images": ["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAT0lEQVR42u3PQQ0AAAgEILV/sItlCh9u0IBOUp9NPScgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBwbwFY4wLYRBP0hgAAAABJRU5ErkJggg=="], "note": "warm-up"}, "questions": {"d": {"type": "noul", "instructions": "Is this a warm-up?", "criteria": {"true": "yes", "false": "no"}}}}'
     } catch { Write-Host "warning: the image warm-up request failed; serving anyway: $_" }
-    $tag = if ($Read2) { 'two-way attention' } else { 'ONE-WAY reading' }
+    $tag = 'ONE-WAY reading'
     Write-Host "H2O-Lightning-4B ready on http://127.0.0.1:$Port/v1/systemone ($tag, Ryzen AI NPU, prompts up to 4096 tokens)"
     while ($true) {
         foreach ($p in $Procs) { if ($p.HasExited) { Stop-Start 'a server exited (see its lines above)' } }

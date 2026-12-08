@@ -10,3 +10,4 @@
 *.npz
 *.zip
 __pycache__/
+/rebuild-notes/

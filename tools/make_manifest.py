@@ -51,7 +51,7 @@ def main():
             documents.append(name)
             continue
         files[name] = {"size": p.stat().st_size, "sha256": sha256(p)}
-    out = {"files": files, "documents": documents}
+    out = {"ryzen_ai_version": "1.9.0", "reading": "one-way", "files": files, "documents": documents}
     if not a.print_only:
         (root / "manifest.json").write_text(json.dumps(out, indent=1) + "\n", encoding="utf-8")
     print(f"{len(files)} files, {sum(f['size'] for f in files.values()) / 1e9:.2f} GB", flush=True)
