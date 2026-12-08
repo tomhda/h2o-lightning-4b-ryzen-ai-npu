@@ -4,7 +4,7 @@
   "model_repo": "h2oai/h2o-lightning-4b",
   "model_revision": "ab3244739a970d21ab67125825efe3d20b111675",
   "parts_repo": "Tomoali/h2o-lightning-4b-ryzen-ai-npu",
-  "parts_revision": "3825469473396eba062a74797a6090f987c7b221",
+  "parts_revision": "147564bdc0dbaf4222aea7b0afdbb702116256f5",
   "vision_source_repo": "amd/Qwen3.5_4B_rai_1.9.0_npu",
   "vision_source_revision": "ec5cc3c1c09aab8fd35e5acf75f49d887413ca41",
   "vision_source_file": "vision.onnx",
