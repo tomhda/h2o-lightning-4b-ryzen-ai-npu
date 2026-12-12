@@ -36,6 +36,13 @@ def _sha(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
+def prefix_key(ids, mm, p, digests):
+    """Identify a causal prefix by its tokens, the original images and their processed sizes."""
+    tokens = ids[:, :p].numpy().astype("<i8").tobytes()
+    images = json.dumps([digests, mm["image_grid_thw"].tolist()]).encode()
+    return _sha(tokens + images)
+
+
 def _decode_image(url: str):
     from PIL import Image
     if not url.startswith("data:"):
@@ -193,7 +200,7 @@ class TorchEngine:
         positions are those of the whole prompt. Returns the readout, whether the first part was kept and where it was cut."""
         p = p // CHUNK * CHUNK
         grid = mm["image_grid_thw"]
-        key = _sha(ids[:, :p].numpy().astype("<i8").tobytes() + json.dumps([digests, grid.tolist()]).encode())
+        key = prefix_key(ids, mm, p, digests)
         mask = torch.ones_like(ids)
         inner = self.model.model
         with torch.inference_mode():
@@ -319,7 +326,7 @@ class TorchEngine:
         self.log(rec)
         return out
 
-    def generation_steps(self, ids, mm):
+    def generation_steps(self, ids, mm, digests=()):
         """Coroutine: yield the final hidden state (float32) at the prompt's end, then accept one token id and yield its
         cached one-way hidden state. The caller applies the head to the permitted rows only."""
         inner = self.model.model
@@ -361,7 +368,7 @@ class TorchEngine:
             raise Refuse(400, f"prompt plus box tokens exceeds the NPU context of {self.max_read}")
         state, chosen_ids, steps, content = grammar.initial, [], [], []
         finish = 'length'
-        runner = self.generation_steps(ids, mm)
+        runner = self.generation_steps(ids, mm, digests)
         t = time.perf_counter()
         try:
             hidden = next(runner)

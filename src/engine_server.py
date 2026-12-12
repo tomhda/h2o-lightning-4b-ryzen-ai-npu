@@ -77,6 +77,8 @@ def main():
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--threads", type=int, default=8, help="torch threads (embeddings, the output head)")
     ap.add_argument("--lm-threads", type=int, default=8, help="npu: the worker's onnxruntime threads")
+    ap.add_argument("--no-box-prefix-cache", action="store_true",
+                    help="npu: read each box generation prompt in full")
     ap.add_argument("--log", default=None, help="append every engine read to this JSONL file")
     ap.add_argument("--worker-log", default=None, help="npu: the worker's stderr goes to this file")
     a = ap.parse_args()
@@ -92,7 +94,8 @@ def main():
                          vision=a.vision_model, deployment=a.deployment)
         print(f"engine: language model worker up in {lm.start_seconds:.1f}s ({lm.info['providers']}; vision "
               f"{lm.info['vision']['providers']}; one-token reads {lm.info['providers']})", flush=True)
-        engine = NE.OnnxEngine(lm, threads=a.threads, log_path=a.log, model_dir=a.model)
+        engine = NE.OnnxEngine(lm, threads=a.threads, log_path=a.log, model_dir=a.model,
+                               box_prefix_cache=not a.no_box_prefix_cache)
     print(f"engine: {a.engine} ready in {time.perf_counter() - t:.1f}s, one-way",
           flush=True)
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(engine))

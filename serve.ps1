@@ -9,6 +9,7 @@
 #   READING      one-way (SHIM_ATTENTION_MODE=causal)
 #   PORT         the shim (8741)          ENGINE_PORT  the engine (8000)
 #   MAX_IMAGES   images per request, 1 to 16 (default from serve_config.json, 8)
+#   BOX_PREFIX_CACHE   1 to reuse the most recent box image prefix, 0 to read full prompts
 #   AFFINITY     a hexadecimal CPU mask for the engine and its worker, e.g. 3333 for the four Zen 5 cores of a
 #                Ryzen AI 7 PRO 350
 param([string]$Config)
@@ -27,6 +28,8 @@ function Setting([string]$Name, [string]$Default) {
 $Reading = Setting 'READING' 'one-way'
 if ($Reading -eq 'two-way') { Stop-Start 'two-way reads require tag rai-1.8.0 with Ryzen AI Software 1.8.0. This version reads one-way only.' }
 if ($Reading -ne 'one-way') { Stop-Start 'READING must be one-way' }
+$BoxPrefixCache = Setting 'BOX_PREFIX_CACHE' '1'
+if ($BoxPrefixCache -notin @('0', '1')) { Stop-Start 'BOX_PREFIX_CACHE must be 0 or 1' }
 
 if (-not $Config) { $Config = Join-Path $Here 'configs\local.json' }
 if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) { Stop-Start "$Config not found: run setup.ps1 first" }
@@ -109,6 +112,7 @@ try {
     $engineArgs = @("`"$Here\src\engine_server.py`"", '--engine', 'npu', '--model', "`"$Model`"", '--lm-model', "`"$NpuModel`"",
         '--vision-model', "`"$VisionModel`"", '--ryzen-python', "`"$RyzenPy`"",
         '--deployment', "`"$Deployment`"", '--port', $EnginePort, '--worker-log', "`"$Logs\worker.log`"")
+    if ($BoxPrefixCache -eq '0') { $engineArgs += '--no-box-prefix-cache' }
     $engine = Start-Process -FilePath $EnginePy -ArgumentList $engineArgs -NoNewWindow -PassThru
     $Procs += $engine
     if ($Affinity) { $engine.ProcessorAffinity = [IntPtr][Convert]::ToInt64($Affinity, 16) }   # the worker inherits it

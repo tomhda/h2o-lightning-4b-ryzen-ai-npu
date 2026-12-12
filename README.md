@@ -4,6 +4,8 @@ AMD Ryzen AI NPU (XDNA 2) port of [h2oai/h2o-lightning-4b](https://huggingface.c
 
 This repository holds the setup, serving and conversion scripts. `setup.ps1` downloads the official model from [h2oai/h2o-lightning-4b](https://huggingface.co/h2oai/h2o-lightning-4b) and the NPU parts from [Tomoali/h2o-lightning-4b-ryzen-ai-npu](https://huggingface.co/Tomoali/h2o-lightning-4b-ryzen-ai-npu).
 
+[How it works and what changed](docs/how-it-works.md) · [高速化の仕組みと測定結果](docs/ja/how-it-works.md)
+
 ## What runs where
 
 | Stage | Runs on | Precision and shape |
@@ -12,10 +14,10 @@ This repository holds the setup, serving and conversion scripts. `setup.ps1` dow
 | Vision encoder | NPU and CPU | The first convolution, 24 blocks and merger run as one NPU node with bfp16 weights. Position interpolation and rotary cos/sin run on the CPU. Images are padded to 1,024, 4,096 or 8,192 patches with copies of their own 2×2 patch groups. Above 8,192 patches, the official PyTorch encoder runs on the CPU |
 | Language model, prompt reads | NPU and CPU | Asymmetric int4, blocks of 128, k_quant. The NPU runs the projections, MLPs, full attention, Gated DeltaNet convolution and linear attention, and most normalizations. The CPU handles the first normalization, decay calculations, rotary table lookups and masks. Up to 4,096 tokens per read |
 | Output head, prompt reads | NPU | int4, blocks of 128, at the last position |
-| Embeddings | CPU | The official BF16 values held in one float32 table, shared with the constrained box head |
-| Box generation | NPU and CPU | The prompt and every following token run on the NPU. The CPU applies only the float32 head rows allowed by the box constraint |
+| Embeddings | CPU | The original BF16 table, shared with the constrained box head |
+| Box generation | NPU and CPU | The NPU reads the shared prefix once and runs each question and its generated tokens separately. The CPU converts just the rows allowed by the box grammar to float32 and applies them |
 
-This version reads one-way. It keeps the state after the shared image prefix, cut at a multiple of 64 tokens, and each question reads the rest. State stays in NPU memory, with past and present bound to the same buffers. The Gated DeltaNet state is copied before continuing a kept prefix. Box generation has its own state and uses a fused NPU node for the 32 layers and final normalization.
+This version reads one-way. It saves the state after a shared image prefix, cut at a multiple of 64 tokens. Ordinary questions use a four-entry cache. Box generation keeps its most recent prefix separately and copies the key/value and Gated DeltaNet states for each question. A fused NPU node runs all 32 layers and the final normalization for each generated token.
 
 Two-way reads are available in tag `rai-1.8.0`, with Ryzen AI Software 1.8.0. `READING=two-way` stops this version with that instruction.
 
@@ -81,6 +83,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\serve.ps1
 | `PORT` | `8741` | The shim's port |
 | `ENGINE_PORT` | `8000` | The engine's loopback port |
 | `MAX_IMAGES` | from `serve_config.json` | Images per request, 1 to 16 |
+| `BOX_PREFIX_CACHE` | `1` | Reuse the last matching image prefix for box generation. Set to `0` before startup to read each box prompt in full. Ordinary reads keep their own cache either way |
 | `AFFINITY` | none | A hexadecimal CPU mask for the engine and worker. `3333` selects the eight logical processors of the four Zen 5 cores on a Ryzen AI 7 PRO 350 |
 
 The shim's `SHIM_*` variables follow the [official model card](https://huggingface.co/h2oai/h2o-lightning-4b#inference-options). This start sets `SHIM_ATTENTION_MODE=causal`.
@@ -120,6 +123,25 @@ A read takes up to 4,096 tokens. Box generation must also fit its prompt and req
 An image with more than 8,192 processed patches uses the official PyTorch vision encoder on the CPU. The language model still runs on the NPU, within its context limit.
 
 ## Measured
+
+### Box generation and memory
+
+On the same Ryzen AI 7 PRO 350, requests with three or four box questions completed faster on all 22 screenshots. The median fell by **19.4%**. The comparison uses the earlier runtime at `86690d7` and the current defaults on Ryzen AI Software 1.9.0, with the same local k_quant model in both runs.
+
+| Metric | Full prompts, float32 table | Shared box prefix, BF16 table |
+|---|---:|---:|
+| Median time per request | 20.90 s | 16.86 s |
+| Visible targets with IoU ≥ 0.5 | 50/54 | 50/54 |
+| Mean IoU | 0.843 | 0.845 |
+| Presence Brier score, 76 questions | 0.033 | 0.033 |
+| Engine private bytes at startup | 4.20–4.21 GB | 2.92 GB |
+| Peak combined private bytes during box requests | 13.20 GB | 12.13 GB |
+
+Presence probabilities matched on all 76 questions. Some coordinates and confidence scores changed, particularly for absent targets. With one box per image, a speedup is uncertain. See [performance and accuracy](docs/how-it-works.md#measurements) for the test conditions and the full-prompt option.
+
+### Original 1.9.0 measurements
+
+The following results cover the larger test set before box prefix reuse and BF16 table storage. The earlier 22.0 s box median comes from a separate run.
 
 On the verified machine, one request at a time, through `serve_config.json` as shipped in the default `aa` mode, one-way, without CPU affinity. The reference is the same shim with `src/engine_server.py --engine torch`: official BF16 weights in CPU PyTorch (transformers 5.19.0), with a float32 output head.
 
@@ -232,6 +254,7 @@ The default destination is `rebuild\`; `-Out` selects a new folder. `-EnginePyth
 |---|---|
 | `setup.ps1`, `serve.ps1`, `convert.ps1` | PowerShell entry points |
 | `src/` | Engine server, NPU and CPU reference engines, NPU worker, box constraint and vision padding |
+| `docs/` | How the engine reuses box prefixes, memory use and paired results in English and Japanese |
 | `tools/convert/` | Language export, 1.9.0 conversion, cache creation, vision fixes and runtime file selection |
 | `tools/download.py`, `tools/make_manifest.py`, `tools/check_paths.py` | Pinned downloads and hashes, manifests and machine-path checks |
 | `configs/example.json` | Runtime version and pinned revisions |

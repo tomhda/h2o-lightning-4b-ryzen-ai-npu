@@ -1,12 +1,10 @@
 """The public TorchEngine with language and vision computation in the Ryzen AI 1.9.0 worker.
-One-way reads always use the model's last-position int4 logits. Embeddings and the constrained box head share one
-float32 table of the official BF16 values. All box token reads run on the NPU. Images above 8,192 patches use the
-official PyTorch vision encoder on the CPU. Image prefixes use the same four-entry LRU in the engine and worker.
+One-way reads use the model's last-position int4 logits. Embeddings and the constrained box head share the original
+BF16 table. All box token reads run on the NPU. Images above 8,192 patches use the official CPU vision encoder.
+Box generation keeps one image prefix separate from the four-entry LRU for ordinary reads.
 """
 from __future__ import annotations
 
-import gc
-import json
 import os
 import pathlib
 import secrets
@@ -105,7 +103,7 @@ class LMClient:
 
 
 class OnnxEngine(RE.TorchEngine):
-    def __init__(self, lm: LMClient, threads=8, log_path=None, **kw):
+    def __init__(self, lm: LMClient, threads=8, log_path=None, box_prefix_cache=True, **kw):
         super().__init__(threads=threads, log_path=log_path, text_layers=False, **kw)
         self.lm = lm
         if not lm.info.get("logits"):
@@ -115,13 +113,12 @@ class OnnxEngine(RE.TorchEngine):
         self.torch_vision = self.vision_compute
         if lm.info.get("vision"):
             self.vision_compute = self._vision_onnx
-        self.table = self.head_w.float()
-        self.head_w = self.table
-        self.model.model.get_input_embeddings().weight.data = torch.empty(0, dtype=torch.bfloat16)
-        gc.collect()
+        self.box_prefix_cache = box_prefix_cache
+        self._box_prefix = None
 
     def _embed(self, ids):
-        return self.table[ids].to(torch.bfloat16)
+        # The output head and embeddings are tied. Only permitted box rows are upcast, in box_grammar.
+        return self.head_w[ids]
 
     def _vision_onnx(self, pixel_values, image_grid_thw, **kw):
         """get_image_features from the worker's vision encoder, image by image (the ONNX model takes one); an image
@@ -166,8 +163,7 @@ class OnnxEngine(RE.TorchEngine):
 
     def forward_split(self, ids, mm, p, digests):
         p = p // RE.CHUNK * RE.CHUNK
-        grid = mm["image_grid_thw"]
-        key = RE._sha(ids[:, :p].numpy().astype("<i8").tobytes() + json.dumps([digests, grid.tolist()]).encode())
+        key = RE.prefix_key(ids, mm, p, digests)
         emb, pos = self._inputs(ids, mm)
         hit = key in self.prefix_cache
         if hit:
@@ -183,14 +179,30 @@ class OnnxEngine(RE.TorchEngine):
         self.lm.run(emb[:, p:], pos[:, :, p:], past=key, logits=True)
         return self._readout_logits(), hit, p
 
-    def generation_steps(self, ids, mm):
-        """Yields final hidden states like TorchEngine.generation_steps; the state has its own worker store and never
-        enters the image-prefix LRU."""
+    def _box_prompt(self, ids, mm, digests, emb, pos, name):
+        """Branch each box from the last matching image prefix, under the engine lock."""
+        p = self.split_point(ids, mm) // RE.CHUNK * RE.CHUNK if self.box_prefix_cache and digests else 0
+        # A one-token suffix would select the fused decode graph instead of prompt processing.
+        if not p or ids.shape[1] - p < 2:
+            return self.lm.run(emb, pos, keep=name, generation=True)
+
+        key = RE.prefix_key(ids, mm, p, digests)
+        if key != self._box_prefix:
+            if self._box_prefix is not None:
+                self.lm.call({"op": "drop", "name": self._box_prefix, "generation": True})
+                self._box_prefix = None
+            self.lm.run(emb[:, :p], pos[:, :, :p], keep=key, generation=True)
+            self._box_prefix = key
+        # With distinct past and keep names the worker copies both KV and DeltaNet state.
+        return self.lm.run(emb[:, p:], pos[:, :, p:], past=key, keep=name, generation=True)
+
+    def generation_steps(self, ids, mm, digests=()):
+        """Yield final hidden states and release the private branch even on early close."""
         name = secrets.token_hex(16)
         try:
             emb, pos = self._inputs(ids, mm)
             maximum = int(pos.max())
-            h = self.lm.run(emb, pos, keep=name, generation=True)
+            h = self._box_prompt(ids, mm, digests, emb, pos, name)
             hidden = h.float()
             at = 0
             with torch.inference_mode():
